@@ -7,6 +7,7 @@ import chess
 import chess.pgn
 import random
 import tkinter.messagebox
+import tkinter.simpledialog
 from tkinter import colorchooser
 import os
 import json
@@ -1392,167 +1393,209 @@ class ChessKnightApp:
         self.draw_coordinates()
         self.draw_pieces()
         self.draw_highlights()
-    def add_random_game(self):
+    CHESSCOM_CFG = 'chesscom.cfg'
+
+    def get_chesscom_contact(self, ask=False, reason=""):
+        """Return the user's chess.com username/email for the API User-Agent.
+        chess.com requires contact info in the User-Agent and blocks shared ones,
+        so each user supplies their own. Saved in chesscom.cfg next to the exe."""
+        contact = ""
+        try:
+            with open(self.CHESSCOM_CFG, 'r', encoding='utf-8') as f:
+                contact = json.load(f).get('contact', '').strip()
+        except (OSError, ValueError):
+            pass
+        if contact and not ask:
+            return contact
+        prompt = (reason + "\n\n" if reason else "") + (
+            "chess.com requires apps to identify who is making API requests.\n"
+            "Enter your chess.com username or an email address.\n"
+            "It is only sent to chess.com, in the request's User-Agent header.")
+        answer = tkinter.simpledialog.askstring("chess.com contact", prompt,
+                                                initialvalue=contact, parent=self.root)
+        if not answer or not answer.strip():
+            return None
+        contact = answer.strip()
+        try:
+            with open(self.CHESSCOM_CFG, 'w', encoding='utf-8') as f:
+                json.dump({'contact': contact}, f)
+        except OSError as e:
+            print(f"Could not save {self.CHESSCOM_CFG}: {e}")
+        return contact
+
+    def add_random_game(self, _retry_after_contact_change=False):
+        contact = self.get_chesscom_contact()
+        if contact is None:
+            return
         self.save_state()
-        max_attempts = 3
-        attempt = 0
-        while attempt < max_attempts:
+        headers = {
+            # chess.com blocks requests whose User-Agent has no contact info,
+            # and blocks contacts shared by many users, so use the user's own.
+            'User-Agent': f'chess-knight-analysis/1.0.2 (contact: {contact})',
+            'Accept': 'application/json',
+        }
+        players = ["Hikaru", "MagnusCarlsen", "FabianoCaruana", "LevonAronian", "DingLiren", "BodhanaS"]
+        random.shuffle(players)
+        max_attempts = 6
+        last_error = None
+
+        class Forbidden(Exception):
+            pass
+
+        def fetch_json(url):
+            response = requests.get(url, headers=headers, timeout=15)
+            if response.status_code == 403:
+                raise Forbidden("403 Forbidden from chess.com")
+            if response.status_code == 404:
+                raise RuntimeError(f"404 Not Found: {url}")
+            if response.status_code == 429:
+                raise RuntimeError("429 Rate limit exceeded: wait a minute and try again")
+            response.raise_for_status()
+            return response.json()
+
+        for attempt in range(max_attempts):
+            username = players[attempt % len(players)]
             try:
-                headers = {
-                    'User-Agent': 'username: chessknightapp, email: chessknightapp@protonmail.com'
-                }
-                players = ["Hikaru", "MagnusCarlsen", "FabianoCaruana", "LevonAronian", "DingLiren", "BodhanaS"]
-                username = random.choice(players)
-                archive_url = f"https://api.chess.com/pub/player/{username}/games/archives"
-                response = requests.get(archive_url, headers=headers)
-                if response.status_code == 403:
-                    raise Exception("403 Forbidden: Check User-Agent header or IP restrictions. Use a valid username/email.")
-                if response.status_code == 429:
-                    raise Exception("429 Rate Limit Exceeded: Wait and try again later.")
-                response.raise_for_status()
-                archives = response.json().get("archives", [])
+                archives = fetch_json(f"https://api.chess.com/pub/player/{username}/games/archives").get("archives", [])
                 if not archives:
-                    raise ValueError("No archives found for player")
-                recent_archives = archives[-6:] if len(archives) > 6 else archives
-                archive_url = random.choice(recent_archives)
-                response = requests.get(archive_url, headers=headers)
-                if response.status_code == 403:
-                    raise Exception("403 Forbidden: Check User-Agent header or IP restrictions.")
-                if response.status_code == 429:
-                    raise Exception("429 Rate Limit Exceeded: Wait and try again later.")
-                response.raise_for_status()
-                games = response.json().get("games", [])
+                    raise ValueError(f"No archives found for {username}")
+                archive_url = random.choice(archives[-6:])
+                games = fetch_json(archive_url).get("games", [])
+                # Only standard chess: variants (crazyhouse, bughouse, ...) don't parse as normal PGN
+                games = [g for g in games if g.get("rules") == "chess" and g.get("pgn")]
                 if not games:
-                    raise ValueError("No games found in archive")
-                game = random.choice(games)
-                pgn = game.get("pgn")
-                if not pgn:
-                    raise ValueError("No PGN found for game")
+                    raise ValueError(f"No standard games in {archive_url}")
+                pgn = random.choice(games)["pgn"]
                 game_pgn = chess.pgn.read_game(io.StringIO(pgn))
-                if not game_pgn:
+                if game_pgn is None or game_pgn.errors:
                     raise ValueError("Invalid PGN")
-                board = game_pgn.board()
-                move_count = len(list(game_pgn.mainline_moves())) // 2
+                moves = list(game_pgn.mainline_moves())
+                move_count = len(moves) // 2
                 if move_count < 10:
                     raise ValueError("Game too short")
+
                 phase = random.choice(["middle", "end"])
                 if phase == "middle":
                     target_move = random.randint(10, min(30, move_count))
                 else:
                     target_move = move_count
-                    temp_board = board.copy()
-                    for i, move in enumerate(game_pgn.mainline_moves()):
+                    temp_board = game_pgn.board()
+                    for i, move in enumerate(moves):
                         temp_board.push(move)
-                        piece_count = sum(1 for sq in chess.SQUARES for p in [temp_board.piece_at(sq)] if p and p.piece_type in [chess.KNIGHT, chess.BISHOP, chess.ROOK, chess.QUEEN])
+                        piece_count = sum(
+                            1 for sq in chess.SQUARES
+                            for p in [temp_board.piece_at(sq)]
+                            if p and p.piece_type in (chess.KNIGHT, chess.BISHOP, chess.ROOK, chess.QUEEN)
+                        )
                         if piece_count <= 6 and i // 2 >= 10:
                             target_move = (i + 1) // 2
                             break
+
                 board = game_pgn.board()
-                i = 0
-                for move in game_pgn.mainline_moves():
-                    if i // 2 >= target_move:
+                ply = 0
+                for move in moves:
+                    if ply // 2 >= target_move:
                         break
-                    if move in board.legal_moves:
-                        board.push(move)
-                    else:
+                    if move not in board.legal_moves:
                         raise chess.IllegalMoveError(f"Illegal move {move} in position {board.fen()}")
-                    i += 1
-                self.board = board
-                self.knights = []
-                self.white_king_pos = None
-                self.black_king_pos = None
-                self.other_pieces = []
-                for square in chess.SQUARES:
-                    piece = board.piece_at(square)
-                    if piece:
-                        row, col = 7 - (square // 8), square % 8
-                        pos = [row, col]
-                        if piece.piece_type == chess.KNIGHT:
-                            color = "white" if piece.color == chess.WHITE else "black"
-                            self.knights.append({"pos": pos, "color": color, "selected": False})
-                        elif piece.piece_type == chess.KING:
-                            if piece.color == chess.WHITE:
-                                self.white_king_pos = pos
-                            else:
-                                self.black_king_pos = pos
-                        else:
-                            self.other_pieces.append({"pos": pos, "type": piece.symbol()})
-                if not self.knights:
-                    self.knights = [
-                        {"pos": [7, 1], "color": "white", "selected": False},
-                        {"pos": [0, 1], "color": "black", "selected": False}
-                    ]
-                self.white_king_selected = False
-                self.black_king_selected = False
-                self.legal_moves = []
-                self.second_moves_groups = []
-                self.right_click_pos = None
-                self.right_click_second_pos = None
-                self.right_click_third_pos = None
-                self.right_click_fourth_pos = None
-                self.right_click_second_moves = []
-                self.right_click_third_moves = []
-                self.right_click_fourth_moves = []
-                self.show_move_numbers = False
-                self.last_random_game_state = {
-                    "knights": [knight.copy() for knight in self.knights],
-                    "white_king_pos": self.white_king_pos[:] if self.white_king_pos else None,
-                    "black_king_pos": self.black_king_pos[:] if self.black_king_pos else None,
-                    "other_pieces": [piece.copy() for piece in self.other_pieces],
-                    "board_fen": self.board.fen() if self.board else None
-                }
-                self.last_random_game_set = True
-                self.game = game_pgn
-                self.move_list = list(game_pgn.mainline_moves())
-                self.current_move = i
-                self.to_start_btn['state'] = tk.NORMAL
-                self.back_btn['state'] = tk.NORMAL
-                self.forward_btn['state'] = tk.NORMAL
-                self.to_end_btn['state'] = tk.NORMAL
-                os.makedirs('pgn', exist_ok=True)
-                filename = self.game_name_var.get().replace(" ", "_").replace("/", "_") + ".pgn"
-                file_path = os.path.join('pgn', filename)
-                with open(file_path, 'w') as f:
-                    f.write(pgn)
-                break
-            except (chess.IllegalMoveError, ValueError, requests.RequestException) as e:
-                print(f"Attempt {attempt + 1} failed: {e}")
-                attempt += 1
-                if attempt == max_attempts:
-                    tk.messagebox.showerror("Error", f"Failed to load random game after {max_attempts} attempts: {str(e)}")
-                    self.reset()
+                    board.push(move)
+                    ply += 1
+            except Forbidden:
+                # Same User-Agent would be refused for every player: don't retry, offer to change it
+                self.reset()
+                if _retry_after_contact_change:
+                    tk.messagebox.showerror("chess.com refused the request",
+                        f"chess.com still returns 403 Forbidden for the contact \"{contact}\".\n"
+                        "Try a different username/email, or try again later (your connection may be rate-limited).")
                     return
-               
-        game_pgn = chess.pgn.read_game(io.StringIO(pgn))
-        # Get player names and event/date for display
-        white = game_pgn.headers.get("White", "White")
-        black = game_pgn.headers.get("Black", "Black")
-        date = game_pgn.headers.get("Date", "")
-        event = game_pgn.headers.get("Event", "")
-        self.game_name_var.set(f"{white} vs {black} {date} {event}")
-        # Assuming you already have your PGN string in 'pgn'
-        game_pgn = chess.pgn.read_game(io.StringIO(pgn))
-        # Create a board and play out all the moves from the game
-        board = game_pgn.board()
-        for move in game_pgn.mainline_moves():
-            board.push(move)
-        # Now set the label based on the side to move in the final position
-        to_move = "White" if board.turn == chess.WHITE else "Black"
-        self.to_move_var.set(f"{to_move} to move")
-        # Set the "to move" label
-        if game_pgn is not None:
-            # After you have set up self.board = board, or just before drawing
+                new_contact = self.get_chesscom_contact(ask=True, reason=(
+                    f"chess.com refused requests sent with the contact \"{contact}\" (403 Forbidden).\n"
+                    "Enter a different chess.com username or email to try again."))
+                if new_contact and new_contact != contact:
+                    self.add_random_game(_retry_after_contact_change=True)
+                return
+            except Exception as e:  # network, HTTP, JSON and PGN problems: try another game
+                last_error = e
+                print(f"Attempt {attempt + 1} ({username}) failed: {e}")
+                continue
+
+            # ---- success: load the position into the app ----
+            self.board = board
+            self.knights = []
+            self.white_king_pos = None
+            self.black_king_pos = None
+            self.other_pieces = []
+            for square in chess.SQUARES:
+                piece = board.piece_at(square)
+                if piece:
+                    pos = [7 - (square // 8), square % 8]
+                    if piece.piece_type == chess.KNIGHT:
+                        color = "white" if piece.color == chess.WHITE else "black"
+                        self.knights.append({"pos": pos, "color": color, "selected": False})
+                    elif piece.piece_type == chess.KING:
+                        if piece.color == chess.WHITE:
+                            self.white_king_pos = pos
+                        else:
+                            self.black_king_pos = pos
+                    else:
+                        self.other_pieces.append({"pos": pos, "type": piece.symbol()})
+            if not self.knights:
+                self.knights = [
+                    {"pos": [7, 1], "color": "white", "selected": False},
+                    {"pos": [0, 1], "color": "black", "selected": False}
+                ]
+            self.white_king_selected = False
+            self.black_king_selected = False
+            self.legal_moves = []
+            self.second_moves_groups = []
+            self.right_click_pos = None
+            self.right_click_second_pos = None
+            self.right_click_third_pos = None
+            self.right_click_fourth_pos = None
+            self.right_click_second_moves = []
+            self.right_click_third_moves = []
+            self.right_click_fourth_moves = []
+            self.show_move_numbers = False
+            self.last_random_game_state = {
+                "knights": [knight.copy() for knight in self.knights],
+                "white_king_pos": self.white_king_pos[:] if self.white_king_pos else None,
+                "black_king_pos": self.black_king_pos[:] if self.black_king_pos else None,
+                "other_pieces": [piece.copy() for piece in self.other_pieces],
+                "board_fen": self.board.fen()
+            }
+            self.last_random_game_set = True
+            self.game = game_pgn
+            self.move_list = moves
+            self.current_move = ply
+            self.to_start_btn['state'] = tk.NORMAL
+            self.back_btn['state'] = tk.NORMAL
+            self.forward_btn['state'] = tk.NORMAL
+            self.to_end_btn['state'] = tk.NORMAL
+
+            # Set the name first, then save the PGN under that name
+            white = game_pgn.headers.get("White", "White")
+            black = game_pgn.headers.get("Black", "Black")
+            date = game_pgn.headers.get("Date", "")
+            event = game_pgn.headers.get("Event", "")
+            self.game_name_var.set(f"{white} vs {black} {date} {event}")
             try:
-                to_move = "White" if board.turn == chess.WHITE else "Black"
-                self.to_move_var.set(f"{to_move} to move")
-            except Exception:
-                self.to_move_var.set("")
-        else:
-            self.to_move_var.set("")
-        self.draw_board()
-        self.draw_coordinates()
-        self.draw_pieces()
-        self.draw_highlights()
+                os.makedirs('pgn', exist_ok=True)
+                filename = f"{white}_vs_{black}_{date}".replace(" ", "_").replace("/", "_").replace(".", "-") + ".pgn"
+                with open(os.path.join('pgn', filename), 'w', encoding='utf-8') as f:
+                    f.write(pgn)
+            except OSError as e:
+                print(f"Could not save PGN: {e}")
+
+            # Side to move in the position actually shown, not the final position
+            self.to_move_var.set("White to move" if board.turn == chess.WHITE else "Black to move")
+            self.draw_board()
+            self.draw_coordinates()
+            self.draw_pieces()
+            self.draw_highlights()
+            return
+
+        tk.messagebox.showerror("Error", f"Failed to load a random game after {max_attempts} attempts:\n{last_error}")
+        self.reset()
     def new_standard_game(self):
         self.save_state()
         self.knights = []
